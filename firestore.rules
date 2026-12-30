@@ -1,0 +1,130 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signed() { return request.auth != null; }
+    function money(v) { return v is int && v >= -1000000000 && v <= 1000000000; }
+    function exact(m, fields) {
+      return m is map && m.keys().hasAll(fields) && m.keys().hasOnly(fields);
+    }
+    function validCode(code) { return code.matches('^[0-9]{6}$'); }
+    function changedOnly(a, b, fields) {
+      return a.diff(b).affectedKeys().hasOnly(fields);
+    }
+    function advance(a,b) { return a.revision is int && a.revision == b.revision + 1; }
+    function joinPlayer(p,b) {
+      return exact(p,['name','money'])
+        && p.name is string && p.name.size() >= 1 && p.name.size() <= 24
+        && p.money == b.initial && money(p.money);
+    }
+    function validCreate(a) {
+      return exact(a,['bank','title','unit','initial','started','players','history','revision'])
+        && a.bank == request.auth.uid
+        && a.title is string && a.title.size() <= 40
+        && a.unit is string && a.unit.size() >= 1 && a.unit.size() <= 12
+        && money(a.initial) && a.started == false
+        && a.players is map && a.players.size() == 1
+        && a.players.keys().hasAll([a.bank])
+        && joinPlayer(a.players[a.bank],a)
+        && a.history is list && a.history.size() == 0 && a.revision == 0;
+    }
+    function validJoin(a,b) {
+      let uid = request.auth.uid;
+      return b.started == false && b.bank in b.players && uid != b.bank && !(uid in b.players)
+        && b.players.size() < 12 && advance(a,b)
+        && changedOnly(a,b,['players','revision'])
+        && a.players.diff(b.players).affectedKeys() == [uid].toSet()
+        && joinPlayer(a.players[uid],b);
+    }
+    function validStart(a,b) {
+      return request.auth.uid == b.bank && b.started == false && a.started == true
+        && b.bank in b.players && b.players.size() >= 2 && advance(a,b)
+        && changedOnly(a,b,['started','revision']);
+    }
+    // Verify only existing player balances change, with names unchanged.
+    function delta(a,b,id,d) {
+      return id is string
+        && b.players.keys().hasAll([id])
+        && a.players.keys().hasAll([id])
+        && exact(a.players[id],['name','money'])
+        && a.players[id].name == b.players[id].name
+        && money(a.players[id].money)
+        && a.players[id].money == b.players[id].money + d;
+    }
+    function changedPlayers(a,b,ids) {
+      let changed = a.players.diff(b.players).affectedKeys();
+      return changed.hasOnly(ids) && changed.hasAll(ids);
+    }
+    function validSend(a,b,e) {
+      let uid = request.auth.uid;
+      let target = e.targets[0];
+      return e.type == 'send' && e.targets.size() == 1
+        && target != uid
+        && changedPlayers(a,b,[uid,target])
+        && delta(a,b,uid,0-e.amount)
+        && delta(a,b,target,e.amount);
+    }
+    function bankTarget(a,b,e,i,d) {
+      return i < e.targets.size() ? delta(a,b,e.targets[i],d) : true;
+    }
+    function validBank(a,b,e) {
+      let d = e.type == 'give' ? e.amount : 0-e.amount;
+      return request.auth.uid == b.bank && (e.type == 'give' || e.type == 'take')
+        && e.targets.size() <= 12
+        && e.targets.toSet().size() == e.targets.size()
+        && changedPlayers(a,b,e.targets)
+        && bankTarget(a,b,e,0,d)
+        && bankTarget(a,b,e,1,d)
+        && bankTarget(a,b,e,2,d)
+        && bankTarget(a,b,e,3,d)
+        && bankTarget(a,b,e,4,d)
+        && bankTarget(a,b,e,5,d)
+        && bankTarget(a,b,e,6,d)
+        && bankTarget(a,b,e,7,d)
+        && bankTarget(a,b,e,8,d)
+        && bankTarget(a,b,e,9,d)
+        && bankTarget(a,b,e,10,d)
+        && bankTarget(a,b,e,11,d);
+    }
+    // Avoid constructing a concatenated list of maps inside Rules.
+    // Check the exact size and preserved tail of the history instead.
+    function historyMatches(a,b) {
+      let prev = b.history.size();
+      let next = a.history.size();
+      return a.history is list && b.history is list
+        && (prev == 0
+          ? next == 1
+          : (prev < 40
+              ? next == prev + 1 && a.history[1:next] == b.history
+              : next == 40 && a.history[1:40] == b.history[0:39]));
+    }
+    function validTransaction(a,b) {
+      let e = a.history[0];
+      return b.started == true && a.started == true && b.bank in b.players
+        && advance(a,b) && changedOnly(a,b,['players','history','revision'])
+        && exact(e,['actor','type','targets','amount'])
+        && e.actor == request.auth.uid
+        && e.targets is list && e.targets.size() >= 1
+        && money(e.amount) && e.amount > 0
+        && historyMatches(a,b)
+        && (e.type == 'send'
+          ? validSend(a,b,e)
+          : validBank(a,b,e));
+    }
+    match /rooms/{code} {
+      allow get: if signed() && validCode(code) &&
+        (resource == null || resource.data.started == false ||
+          resource.data.bank == request.auth.uid ||
+          request.auth.uid in resource.data.players);
+      allow list: if false;
+      allow create: if signed() && validCode(code) && validCreate(request.resource.data);
+      allow update: if signed() && validCode(code) &&
+        (resource.data.started == true
+          ? validTransaction(request.resource.data,resource.data)
+          : (request.auth.uid == resource.data.bank
+              ? validStart(request.resource.data,resource.data)
+              : validJoin(request.resource.data,resource.data)));
+      allow delete: if false;
+    }
+    match /{document=**} { allow read, write: if false; }
+  }
+}
